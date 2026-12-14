@@ -1,4 +1,4 @@
 <Solution>
-  <Project Path="ComponentPanel.SocketClient/ComponentPanel.SocketClient.csproj" />
-  <Project Path="ComponentPanel.SocketServer/ComponentPanel.SocketServer.csproj" />
+  <Project Path="ComponentPanel.SocketClient/ComponentPanel.SocketClient.csproj" Id="a17b7f16-30b5-4552-a4bf-0de7d4d2d7b7" />
+  <Project Path="ComponentPanel.SocketServer/ComponentPanel.SocketServer.csproj" Id="b271bca6-6b2d-4e1e-8a63-33d7229699df" />
 </Solution>

@@ -2,7 +2,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.Remoting.Messaging;
-using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -14,8 +14,15 @@ namespace ComponentPanel.SocketClient
         private event EventHandler OnReceive;
         private event EventHandler OnSend;
         private event EventHandler OnError;
+        private event EventHandler OnDisconnect;
         private TcpClient client;
         private NetworkStream stream;
+        private readonly SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
+        private readonly object disconnectLock = new object();
+        private CancellationTokenSource heartbeatCts;
+        private DateTime lastActiveTime;
+        private bool isConnected;
+        private volatile bool isClosing;
         public MainForm()
         {
             InitializeComponent();
@@ -24,6 +31,7 @@ namespace ComponentPanel.SocketClient
             OnReceive += MainForm_OnReceive;
             OnSend += MainForm_OnSend;
             OnError += MainForm_OnError;
+            OnDisconnect += MainForm_OnDisconnect;
 
             EnableButton(false);
             LoadStatus(0);
@@ -31,6 +39,11 @@ namespace ComponentPanel.SocketClient
 
         private void CloseClient()
         {
+            isClosing = true;
+
+            heartbeatCts?.Cancel();
+            heartbeatCts = null;
+
             if (stream != null)
             {
                 stream.Close();
@@ -85,6 +98,33 @@ namespace ComponentPanel.SocketClient
 
                 AddLog($"Conn：{clientId}");
             }
+        }
+
+        private void MainForm_OnDisconnect(object sender, EventArgs e)
+        {
+            string reason = sender as string;
+
+            EnableButton(false);
+            LoadStatus(0);
+            CloseClient();
+
+            AddLog($"Disc: {reason}");
+        }
+
+        /// <summary>
+        /// 统一处理连接断开（对端关闭连接、读写异常、心跳超时），通过 isConnected 标记防止重复触发。
+        /// </summary>
+        private void HandleDisconnected(string reason)
+        {
+            lock (disconnectLock)
+            {
+                if (!isConnected)
+                    return;
+
+                isConnected = false;
+            }
+
+            OnDisconnect.Invoke(reason, EventArgs.Empty);
         }
 
         private void LoadStatus(int type)
@@ -142,6 +182,7 @@ namespace ComponentPanel.SocketClient
                 string ip = Tb_IP.Text.Trim();
                 int port = Int32.Parse(Tb_Port.Text.Trim());
 
+                isClosing = false;
                 stream = null;
                 client = new TcpClient();
 
@@ -171,9 +212,14 @@ namespace ComponentPanel.SocketClient
                 stream = client.GetStream();
                 if (stream != null)
                 {
+                    lastActiveTime = DateTime.Now;
+                    isConnected = true;
+                    heartbeatCts = new CancellationTokenSource();
+
                     OnConnect.Invoke(client.Client.LocalEndPoint.ToString(), EventArgs.Empty);
 
                     _ = RecevieDataAsync(stream);
+                    _ = HeartbeatLoopAsync(stream, heartbeatCts.Token);
                 }
             }
             catch (Exception ex)
@@ -182,34 +228,130 @@ namespace ComponentPanel.SocketClient
             }
         }
 
+        /// <summary>
+        /// 定时向服务端发送心跳包；若超过心跳超时时间未收到服务端任何数据（含心跳应答），判定连接已断开。
+        /// </summary>
+        private async Task HeartbeatLoopAsync(NetworkStream heartbeatStream, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(PacketProtocol.HeartbeatIntervalMs, token);
+
+                    if ((DateTime.Now - lastActiveTime).TotalMilliseconds > PacketProtocol.HeartbeatTimeoutMs)
+                    {
+                        HandleDisconnected("心跳超时，服务端无响应");
+                        break;
+                    }
+
+                    await SendPacketAsync(heartbeatStream, PacketType.HeartbeatPing, string.Empty);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 连接关闭时的正常取消，无需处理
+            }
+            catch (Exception ex)
+            {
+                // 主动断开连接过程中，流可能已被释放，由此产生的异常属于预期情况，无需上报为错误
+                if (!isClosing)
+                {
+                    OnError.Invoke(ex, EventArgs.Empty);
+                }
+            }
+        }
+
         private async Task RecevieDataAsync(NetworkStream stream)
         {
-            byte[] buffer = new byte[1_024];
-            while (client != null)
-            {
-                int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
-                if (bytesRead == 0)
-                {
-                    break;
-                }
-                    
-                string message = Encoding.UTF8.GetString(buffer, 0, bytesRead);
+            byte[] buffer = new byte[4_096];
+            PacketReceiveBuffer receiveBuffer = new PacketReceiveBuffer();
 
-                OnReceive.Invoke(message, EventArgs.Empty);
+            try
+            {
+                while (client != null)
+                {
+                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
+                    if (bytesRead == 0)
+                    {
+                        break;
+                    }
+
+                    // 将本次读取到的数据追加到接收缓冲区，再循环拆包，
+                    // 从而兼容一次读取到多个包（粘包）或一个包被拆分为多次读取（半包）的情况。
+                    receiveBuffer.Append(buffer, bytesRead);
+
+                    while (receiveBuffer.TryReadPacket(out PacketType type, out string payload))
+                    {
+                        lastActiveTime = DateTime.Now;
+
+                        if (type == PacketType.Data)
+                        {
+                            OnReceive.Invoke(payload, EventArgs.Empty);
+                        }
+                        else if (type == PacketType.HeartbeatPing)
+                        {
+                            _ = SendPacketAsync(stream, PacketType.HeartbeatPong, string.Empty);
+                        }
+                        // HeartbeatPong 仅用于刷新上面的存活时间，无需额外处理。
+                    }
+                }
             }
+            catch (Exception ex)
+            {
+                // 主动断开连接过程中，流可能已被释放，由此产生的异常属于预期情况，无需上报为错误
+                if (!isClosing)
+                {
+                    OnError.Invoke(ex, EventArgs.Empty);
+                }
+            }
+
+            HandleDisconnected("与服务端的连接已断开");
         }
 
         private async Task SendDataAsync(NetworkStream stream, string message)
         {
-            byte[] buffer = Encoding.UTF8.GetBytes(message);
-            await stream.WriteAsync(buffer, 0, buffer.Length);
+            if (stream == null || string.IsNullOrEmpty(message))
+                return;
+
+            await SendPacketAsync(stream, PacketType.Data, message);
 
             OnSend.Invoke(message, EventArgs.Empty);
+        }
+
+        /// <summary>
+        /// 按协议封包后发送。使用信号量保证同一连接上的写操作串行化，避免心跳包与业务数据包并发交错写入。
+        /// </summary>
+        private async Task SendPacketAsync(NetworkStream stream, PacketType type, string payload)
+        {
+            if (stream == null)
+                return;
+
+            byte[] frame = PacketProtocol.Pack(type, payload);
+
+            await sendLock.WaitAsync();
+            try
+            {
+                await stream.WriteAsync(frame, 0, frame.Length);
+            }
+            catch (Exception) when (isClosing)
+            {
+                // 正在主动断开连接，流可能已被释放，忽略由此产生的异常
+            }
+            finally
+            {
+                sendLock.Release();
+            }
         }
 
 
         private void Btn_DisConnect_Click(object sender, EventArgs e)
         {
+            lock (disconnectLock)
+            {
+                isConnected = false;
+            }
+
             EnableButton(false);
             LoadStatus(0);
             CloseClient();
