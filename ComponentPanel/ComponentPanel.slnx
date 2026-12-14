@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="ComponentPanel.SocketClient/ComponentPanel.SocketClient.csproj" />
+  <Project Path="ComponentPanel.SocketServer/ComponentPanel.SocketServer.csproj" />
+</Solution>
